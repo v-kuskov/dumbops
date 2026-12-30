@@ -1,9 +1,23 @@
 /**
- * Broad-scan detection for shell commands: option specs, per-command checks,
- * Windows cmd/PowerShell wrappers, and help/version query detection.
+ * Broad-scan detection for shell commands: option specs, declarative scan
+ * records, Windows cmd/PowerShell wrappers, wrapper unwrapping, and
+ * help/version query detection.
  */
-import { optionValues, parseArgs, type Arg, type OptionSpec, type ParsedArgs } from "./args.ts";
-import { isBroadTarget, type PathContext } from "./paths.ts";
+import {
+  commandName,
+  optionValues,
+  parseArgs,
+  type Arg,
+  type OptionSpec,
+  type ParsedArgs,
+} from "./args.ts";
+import {
+  isBroadTarget,
+  resolveDirectory,
+  withCwd,
+  withUnknownCwd,
+  type PathContext,
+} from "./paths.ts";
 
 export const PREFIX = "dumbops blocked: ";
 
@@ -120,14 +134,32 @@ const FIND_SPEC: OptionSpec = {
   restArgsAfter: ["-exec", "-execdir", "-ok", "-okdir"],
 };
 
-interface CommandDef {
+interface ScanRecordBase {
   spec: OptionSpec;
   /** Short option characters that mean "help" or "version" for this command. */
   shortHelp?: string;
   /** Rewrite argv before option parsing (e.g. bundled tar flags). */
   normalize?: (args: Arg[]) => Arg[];
-  check: (name: string, args: Arg[], ctx: PathContext, parsed: ParsedArgs) => string | undefined;
 }
+
+/** A record that runs the shared scan pipeline. */
+interface PipelineScan extends ScanRecordBase {
+  /** Label used in the block reason. */
+  label: (name: string) => string;
+  /** Absent = always recursive. */
+  recursive?: (parsed: ParsedArgs) => boolean;
+  /** Scan targets (operands / option values). */
+  targets: (args: Arg[], parsed: ParsedArgs) => Arg[];
+  /** Check cwd when no target is given. Default true; set false for copy/archive-like commands. */
+  defaultToCwd?: boolean;
+}
+
+/** Escape hatch: adapters that do not fit the scan pipeline (updatedb, cmd, powershell/pwsh). */
+interface CustomScan extends ScanRecordBase {
+  custom: (args: Arg[], ctx: PathContext) => string | undefined;
+}
+
+type ScanRecord = PipelineScan | CustomScan;
 
 function parsedRecursive(parsed: ParsedArgs, shorts: string, longs: readonly string[]): boolean {
   for (const ch of shorts) if (parsed.shortFlags.has(ch)) return true;
@@ -144,27 +176,47 @@ function patternGiven(parsed: ParsedArgs): boolean {
   );
 }
 
-function grepCheck(name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  const recursive =
+const grepScan: PipelineScan = {
+  spec: GREP_SPEC,
+  shortHelp: "V",
+  label: (name) => `${name} -r`,
+  recursive: (parsed) =>
     parsedRecursive(parsed, "rR", ["recursive", "dereference-recursive"]) ||
-    optionValues(parsed, "d", "directories").some((v) => v.text === "recurse");
-  if (!recursive) return undefined;
-  const paths = patternGiven(parsed) ? parsed.operands : parsed.operands.slice(1);
-  return checkScanTargets(paths, true, `${name} -r`, ctx);
-}
+    optionValues(parsed, "d", "directories").some((v) => v.text === "recurse"),
+  targets: (_args, parsed) => (patternGiven(parsed) ? parsed.operands : parsed.operands.slice(1)),
+};
 
-function ugrepCheck(_name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
+const ugrepScan: PipelineScan = {
   // ugrep recurses by default.
-  const paths = patternGiven(parsed) ? parsed.operands : parsed.operands.slice(1);
-  return checkScanTargets(paths, true, "ugrep", ctx);
+  spec: GREP_SPEC,
+  shortHelp: "V",
+  label: () => "ugrep",
+  targets: (_args, parsed) => (patternGiven(parsed) ? parsed.operands : parsed.operands.slice(1)),
+};
+
+/** First operand is the pattern; remaining operands are paths (default: cwd). */
+function searchFamilyScan(name: string, spec: OptionSpec, shortHelp?: string): PipelineScan {
+  return {
+    spec,
+    shortHelp,
+    label: () => name,
+    targets: (_args, parsed) => parsed.operands.slice(1),
+  };
 }
 
-function agFamilyCheck(name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  // First operand is the pattern; remaining operands are paths (default: cwd).
-  return checkScanTargets(parsed.operands.slice(1), true, name, ctx);
-}
+const rgScan: PipelineScan = {
+  spec: RG_SPEC,
+  shortHelp: "Vh",
+  label: () => "rg",
+  targets: (_args, parsed) => {
+    const filesOnly = parsed.longFlags.has("files");
+    const paths = patternGiven(parsed) || filesOnly ? parsed.operands : parsed.operands.slice(1);
+    return [...paths, ...optionValues(parsed, "search-path", "base-directory")];
+  },
+};
 
-function findCheck(_name: string, args: Arg[], ctx: PathContext): string | undefined {
+/** Extract `find` path operands from raw args, skipping `-H/-L/-P`, `-O`, and `-D`. */
+function findTargets(args: Arg[]): Arg[] {
   let index = 1;
   while (index < args.length) {
     const text = args[index].text;
@@ -185,108 +237,122 @@ function findCheck(_name: string, args: Arg[], ctx: PathContext): string | undef
     paths.push(args[index]);
     index++;
   }
-  return checkScanTargets(paths, true, "find", ctx);
+  return paths;
 }
 
-function fdCheck(_name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  const paths = parsed.operands.slice(1);
-  const extra = optionValues(parsed, "search-path", "base-directory");
-  const all = [...paths, ...extra];
-  return checkScanTargets(all, all.length === 0, "fd", ctx);
+const findScan: PipelineScan = {
+  spec: FIND_SPEC,
+  label: () => "find",
+  targets: (args) => findTargets(args),
+};
+
+const fdScan: PipelineScan = {
+  spec: FD_SPEC,
+  shortHelp: "Vh",
+  label: () => "fd",
+  targets: (_args, parsed) => [
+    ...parsed.operands.slice(1),
+    ...optionValues(parsed, "search-path", "base-directory"),
+  ],
+};
+
+function operandsScan(spec: OptionSpec, label: string, shortHelp?: string): PipelineScan {
+  return {
+    spec,
+    shortHelp,
+    label: () => label,
+    targets: (_args, parsed) => parsed.operands,
+  };
 }
 
-function lsCheck(_name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  if (!parsedRecursive(parsed, "R", ["recursive"])) return undefined;
-  return checkScanTargets(parsed.operands, true, "ls -R", ctx);
-}
+const lsScan: PipelineScan = {
+  spec: LS_SPEC,
+  label: () => "ls -R",
+  recursive: (parsed) => parsedRecursive(parsed, "R", ["recursive"]),
+  targets: (_args, parsed) => parsed.operands,
+};
 
-function copyCheck(name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  if (!parsedRecursive(parsed, "rRa", ["recursive", "archive"])) return undefined;
-  const hasTargetDir = parsed.values.has("t") || parsed.values.has("target-directory");
-  const sources = hasTargetDir || parsed.operands.length <= 1
-    ? parsed.operands
-    : parsed.operands.slice(0, -1);
-  return checkScanTargets(sources, false, `${name} -r`, ctx);
-}
-
-function rsyncCheck(_name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  if (!parsedRecursive(parsed, "ra", ["recursive", "archive"])) return undefined;
-  const sources = parsed.operands.length <= 1 ? parsed.operands : parsed.operands.slice(0, -1);
-  return checkScanTargets(sources, false, "rsync -a", ctx);
-}
-
-function chmodCheck(name: string, _args: Arg[], ctx: PathContext, parsed: ParsedArgs): string | undefined {
-  if (!parsedRecursive(parsed, "R", ["recursive"])) return undefined;
-  const paths = parsed.values.has("reference") ? parsed.operands : parsed.operands.slice(1);
-  return checkScanTargets(paths, false, `${name} -R`, ctx);
-}
-
-const COMMANDS: Record<string, CommandDef> = {
-  updatedb: {
-    spec: {},
-    check: () =>
-      PREFIX +
-      "`updatedb` rebuilds the system-wide locate database and can take minutes. Scope the task to the repository instead.",
-  },
-  grep: { spec: GREP_SPEC, shortHelp: "V", check: grepCheck },
-  egrep: { spec: GREP_SPEC, shortHelp: "V", check: grepCheck },
-  fgrep: { spec: GREP_SPEC, shortHelp: "V", check: grepCheck },
-  ugrep: { spec: GREP_SPEC, shortHelp: "V", check: ugrepCheck },
-  rg: {
-    spec: RG_SPEC,
-    shortHelp: "Vh",
-    check: (_name, _args, ctx, parsed) => {
-      const filesOnly = parsed.longFlags.has("files");
-      const paths = patternGiven(parsed) || filesOnly ? parsed.operands : parsed.operands.slice(1);
-      const extra = optionValues(parsed, "search-path", "base-directory");
-      return checkScanTargets([...paths, ...extra], true, "rg", ctx);
+function copyScan(name: string): PipelineScan {
+  return {
+    spec: COPY_SPEC,
+    label: () => `${name} -r`,
+    recursive: (parsed) => parsedRecursive(parsed, "rRa", ["recursive", "archive"]),
+    targets: (_args, parsed) => {
+      const hasTargetDir = parsed.values.has("t") || parsed.values.has("target-directory");
+      return hasTargetDir || parsed.operands.length <= 1 ? parsed.operands : parsed.operands.slice(0, -1);
     },
-  },
-  find: { spec: FIND_SPEC, check: findCheck },
-  fd: { spec: FD_SPEC, shortHelp: "Vh", check: fdCheck },
-  du: {
-    spec: DU_SPEC,
-    shortHelp: "V",
-    check: (_name, _args, ctx, parsed) => checkScanTargets(parsed.operands, true, "du", ctx),
-  },
-  tree: {
-    spec: TREE_SPEC,
-    shortHelp: "V",
-    check: (_name, _args, ctx, parsed) => checkScanTargets(parsed.operands, true, "tree", ctx),
-  },
-  ls: { spec: LS_SPEC, check: lsCheck },
-  ag: { spec: AG_SPEC, shortHelp: "V", check: agFamilyCheck },
-  pt: { spec: AG_SPEC, shortHelp: "V", check: agFamilyCheck },
-  ack: { spec: ACK_SPEC, check: agFamilyCheck },
-  sift: { spec: SIFT_SPEC, check: agFamilyCheck },
-  tar: {
-    spec: TAR_SPEC,
-    normalize: normalizeTarArgs,
-    check: (_name, _args, ctx, parsed) => {
-      if (!parsedRecursive(parsed, "c", ["create"])) return undefined;
-      const dirs = optionValues(parsed, "C", "directory");
-      return checkScanTargets([...parsed.operands, ...dirs], false, "tar archive", ctx);
-    },
-  },
-  cp: { spec: COPY_SPEC, check: copyCheck },
-  mv: { spec: COPY_SPEC, check: copyCheck },
-  rsync: { spec: RSYNC_SPEC, shortHelp: "V", check: rsyncCheck },
-  chmod: { spec: CHMOD_SPEC, check: chmodCheck },
-  chown: { spec: CHMOD_SPEC, check: chmodCheck },
-  chgrp: { spec: CHMOD_SPEC, check: chmodCheck },
-  cmd: { spec: {}, check: (_name, args, ctx) => evaluateWindowsCmd(args, ctx) },
-  powershell: { spec: {}, check: (_name, args, ctx) => evaluatePowerShell(args, ctx) },
-  pwsh: { spec: {}, check: (_name, args, ctx) => evaluatePowerShell(args, ctx) },
+    defaultToCwd: false,
+  };
+}
+
+const rsyncScan: PipelineScan = {
+  spec: RSYNC_SPEC,
+  shortHelp: "V",
+  label: () => "rsync -a",
+  recursive: (parsed) => parsedRecursive(parsed, "ra", ["recursive", "archive"]),
+  targets: (_args, parsed) => (parsed.operands.length <= 1 ? parsed.operands : parsed.operands.slice(0, -1)),
+  defaultToCwd: false,
+};
+
+function permissionScan(name: string): PipelineScan {
+  return {
+    spec: CHMOD_SPEC,
+    label: () => `${name} -R`,
+    recursive: (parsed) => parsedRecursive(parsed, "R", ["recursive"]),
+    targets: (_args, parsed) => (parsed.values.has("reference") ? parsed.operands : parsed.operands.slice(1)),
+    defaultToCwd: false,
+  };
+}
+
+const tarScan: PipelineScan = {
+  spec: TAR_SPEC,
+  normalize: normalizeTarArgs,
+  label: () => "tar archive",
+  recursive: (parsed) => parsedRecursive(parsed, "c", ["create"]),
+  targets: (_args, parsed) => [...parsed.operands, ...optionValues(parsed, "C", "directory")],
+  defaultToCwd: false,
+};
+
+const UPDATEDB_REASON =
+  PREFIX +
+  "`updatedb` rebuilds the system-wide locate database and can take minutes. Scope the task to the repository instead.";
+
+const COMMANDS: Record<string, ScanRecord> = {
+  updatedb: { spec: {}, custom: () => UPDATEDB_REASON },
+  grep: grepScan,
+  egrep: grepScan,
+  fgrep: grepScan,
+  ugrep: ugrepScan,
+  rg: rgScan,
+  find: findScan,
+  fd: fdScan,
+  du: operandsScan(DU_SPEC, "du", "V"),
+  tree: operandsScan(TREE_SPEC, "tree", "V"),
+  ls: lsScan,
+  ag: searchFamilyScan("ag", AG_SPEC, "V"),
+  pt: searchFamilyScan("pt", AG_SPEC, "V"),
+  ack: searchFamilyScan("ack", ACK_SPEC),
+  sift: searchFamilyScan("sift", SIFT_SPEC),
+  tar: tarScan,
+  cp: copyScan("cp"),
+  mv: copyScan("mv"),
+  rsync: rsyncScan,
+  chmod: permissionScan("chmod"),
+  chown: permissionScan("chown"),
+  chgrp: permissionScan("chgrp"),
+  cmd: { spec: {}, custom: (args, ctx) => evaluateWindowsCmd(args, ctx) },
+  powershell: { spec: {}, custom: (args, ctx) => evaluatePowerShell(args, ctx) },
+  pwsh: { spec: {}, custom: (args, ctx) => evaluatePowerShell(args, ctx) },
 };
 
 /**
  * True only when --help/--version/-V appears as an actual option flag, not as
  * an operand or the value of another option (e.g. `grep -r -e --help /`).
  */
-function isHelpQuery(parsed: ParsedArgs, def: CommandDef): boolean {
+function isHelpQuery(parsed: ParsedArgs, record: ScanRecordBase): boolean {
   if (parsed.longFlags.has("help") || parsed.longFlags.has("version")) return true;
-  if (def.shortHelp) {
-    for (const ch of def.shortHelp) {
+  if (record.shortHelp) {
+    for (const ch of record.shortHelp) {
       if (parsed.shortFlags.has(ch)) return true;
     }
   }
@@ -294,53 +360,150 @@ function isHelpQuery(parsed: ParsedArgs, def: CommandDef): boolean {
 }
 
 export function evaluateBroadScan(name: string, args: Arg[], ctx: PathContext): string | undefined {
-  const def = COMMANDS[name];
-  if (!def) return undefined;
-  const normalized = def.normalize ? def.normalize(args) : args;
-  const parsed = parseArgs(normalized.slice(1), def.spec);
-  if (isHelpQuery(parsed, def)) return undefined;
-  return def.check(name, normalized, ctx, parsed);
+  const record = COMMANDS[name];
+  if (!record) return undefined;
+  const normalized = record.normalize ? record.normalize(args) : args;
+  const parsed = parseArgs(normalized.slice(1), record.spec);
+  if (isHelpQuery(parsed, record)) return undefined;
+  if ("custom" in record) return record.custom(normalized, ctx);
+  if (record.recursive && !record.recursive(parsed)) return undefined;
+  return checkScanTargets(
+    record.targets(normalized, parsed),
+    record.defaultToCwd !== false,
+    record.label(name),
+    ctx,
+  );
 }
 
+// ---------------------------------------------------------------------------
+// Windows cmd / PowerShell wrappers
+// ---------------------------------------------------------------------------
+
+const CMD_COMMAND_SWITCHES = new Set(["/c", "//c", "/k", "//k"]);
+const POWERSHELL_COMMAND_SWITCHES = new Set(["-command", "-c"]);
+
 function evaluateWindowsCmd(args: Arg[], ctx: PathContext): string | undefined {
-  const tokens = tokenizeJoined(args.slice(1));
-  const lower = tokens.map((t) => t.toLowerCase());
+  const tokens = expandInlineScript(shellArgs(args), CMD_COMMAND_SWITCHES);
+  const lower = tokens.map((t) => t.text.toLowerCase());
   const dirIndex = lower.indexOf("dir");
   if (dirIndex < 0) return undefined;
-  if (!lower.includes("/s")) return undefined;
+  if (!hasUnquoted(tokens, "/s")) return undefined;
   const target = extractWindowsTarget(tokens, lower, dirIndex, new Set(), isCmdSwitch);
   return checkWindowsTarget("cmd dir /s", target, ctx);
 }
 
 function evaluatePowerShell(args: Arg[], ctx: PathContext): string | undefined {
-  const tokens = tokenizeJoined(args.slice(1));
-  const lower = tokens.map((t) => t.toLowerCase());
+  const tokens = expandInlineScript(shellArgs(args), POWERSHELL_COMMAND_SWITCHES);
+  const lower = tokens.map((t) => t.text.toLowerCase());
   const commandIndex = lower.findIndex((t) => t === "get-childitem" || t === "gci");
   if (commandIndex < 0) return undefined;
-  if (!lower.includes("-recurse")) return undefined;
+  if (!hasUnquoted(tokens, "-recurse")) return undefined;
   const target = extractWindowsTarget(
     tokens,
     lower,
     commandIndex,
     new Set(["-path", "-literalpath"]),
-    (token) => token.length > 1 && token.startsWith("-"),
+    (arg) => !arg.quoted && arg.text.length > 1 && arg.text.startsWith("-"),
   );
   return checkWindowsTarget("PowerShell Get-ChildItem -Recurse", target, ctx);
 }
 
-/** A bare `/` is a drive root path, not a cmd switch. */
-function isCmdSwitch(token: string): boolean {
-  return token.length > 1 && (token.startsWith("/") || token.startsWith("-"));
+/** Expand an inline cmd/PowerShell script argument into its own tokens. */
+function expandInlineScript(tokens: Arg[], switches: Set<string>): Arg[] {
+  const expanded: Arg[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    expanded.push(token);
+    if (!token.quoted && switches.has(token.text.toLowerCase()) && i + 1 < tokens.length) {
+      expanded.push(...splitInlineScript(tokens[++i].text));
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Split a cmd/PowerShell script string into words. Unlike bash, backslash is a
+ * path separator here, not an escape; `"` and `'` group words.
+ */
+function splitInlineScript(text: string): Arg[] {
+  const tokens: Arg[] = [];
+  let current = "";
+  let quoted = false;
+  let started = false;
+  let inQuote: string | null = null;
+  const flush = () => {
+    if (started) tokens.push({ text: current, dynamic: false, quoted });
+    current = "";
+    quoted = false;
+    started = false;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuote) {
+      if (ch === "\\" && text[i + 1] === inQuote) {
+        // The closing quote arrived bash-escaped (\").
+        inQuote = null;
+        i++;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "\\" && (text[i + 1] === '"' || text[i + 1] === "'")) {
+      // A bash-escaped quote (\") inside an inline script is a literal quote.
+      inQuote = text[++i];
+      quoted = true;
+      started = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      quoted = true;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    started = true;
+    current += ch;
+  }
+  flush();
+  return tokens;
+}
+
+/**
+ * Arguments as cmd/PowerShell see them: bash removes its own quoting before the
+ * process starts, so shell-level words reach cmd/PowerShell unquoted.
+ */
+function shellArgs(args: Arg[]): Arg[] {
+  return args.slice(1).map((arg) => (arg.quoted ? { ...arg, quoted: false } : arg));
+}
+
+/** True only when an unquoted token matches (in-script quoted options are data). */
+function hasUnquoted(tokens: Arg[], value: string): boolean {
+  return tokens.some((token) => !token.quoted && token.text.toLowerCase() === value);
+}
+
+/** A bare `/` is a drive root path, not a cmd switch. Quoted tokens are never switches. */
+function isCmdSwitch(arg: Arg): boolean {
+  if (arg.quoted) return false;
+  const text = arg.text;
+  if (text.length <= 1 || !(text.startsWith("/") || text.startsWith("-"))) return false;
+  // A token with another separator is a path (`/c/Users`), not a switch.
+  return !text.slice(1).includes("/") && !text.slice(1).includes("\\");
 }
 
 /** Find the first path operand after a command token, skipping switches and option values. */
 function extractWindowsTarget(
-  tokens: string[],
+  tokens: Arg[],
   lower: string[],
   commandIndex: number,
   valueOptions: Set<string>,
-  isSwitch: (token: string) => boolean,
-): string | undefined {
+  isSwitch: (token: Arg) => boolean,
+): Arg | undefined {
   for (let i = commandIndex + 1; i < tokens.length; i++) {
     const token = lower[i];
     if (valueOptions.has(token)) {
@@ -353,20 +516,11 @@ function extractWindowsTarget(
   return undefined;
 }
 
-function checkWindowsTarget(label: string, target: string | undefined, ctx: PathContext): string | undefined {
+function checkWindowsTarget(label: string, target: Arg | undefined, ctx: PathContext): string | undefined {
   if (target) {
-    return isBroadTarget(target, ctx) ? broadScanReason(label, `"${target}"`) : undefined;
+    return isBroadTarget(target, ctx) ? broadScanReason(label, `"${target.text}"`) : undefined;
   }
   return checkScanTargets([], true, label, ctx);
-}
-
-function tokenizeJoined(args: Arg[]): string[] {
-  return args
-    .map((a) => a.text)
-    .join(" ")
-    .split(/\s+/)
-    .map((token) => token.replace(/^['"]|['"]$/g, ""))
-    .filter(Boolean);
 }
 
 function normalizeTarArgs(args: Arg[]): Arg[] {
@@ -401,4 +555,86 @@ function broadScanReason(label: string, target: string): string {
     `\`${label}\` would recurse over ${target}, which is a filesystem root, drive root, home directory, home parent, UNC share, or virtual filesystem. ` +
     "Narrow the path to the project or a subdirectory (e.g. `.` or `src/`)."
   );
+}
+
+// ---------------------------------------------------------------------------
+// Wrapper prefixes (`sudo`, `env`, `npx`, ...)
+// ---------------------------------------------------------------------------
+
+export interface WrapperDef {
+  spec: OptionSpec;
+  /** Short/long option names whose value is a directory to chdir into. */
+  chdirValues?: readonly string[];
+  /** Selects the inner command args; return undefined to stop unwrapping. */
+  inner?: (parsed: ParsedArgs, defaultOperands: Arg[]) => Arg[] | undefined;
+}
+
+const WRAPPERS: Record<string, WrapperDef> = {
+  sudo: {
+    spec: {
+      shortValue: "ugpCDhUrT",
+      longValue: ["user", "group", "prompt", "chdir", "close-from", "host", "other-user", "role", "type"],
+      stopAtOperand: true,
+    },
+    chdirValues: ["D", "chdir"],
+  },
+  env: {
+    spec: {
+      shortValue: "uCS",
+      longValue: ["unset", "chdir", "split-string"],
+      stopAtOperand: true,
+    },
+    chdirValues: ["C", "chdir"],
+  },
+  nice: { spec: { shortValue: "n", longValue: ["adjustment"], stopAtOperand: true } },
+  time: { spec: { shortValue: "fo", longValue: ["format", "output"], stopAtOperand: true } },
+  exec: { spec: { shortValue: "a", stopAtOperand: true } },
+  command: {
+    spec: { stopAtOperand: true },
+    // `command -v`/`command -V` queries the command, it does not run it.
+    inner: (parsed, defaultOperands) =>
+      parsed.shortFlags.has("v") || parsed.shortFlags.has("V") ? undefined : defaultOperands,
+  },
+  nohup: { spec: { stopAtOperand: true } },
+  builtin: { spec: { stopAtOperand: true } },
+  npx: {
+    spec: {
+      shortValue: "pc",
+      longValue: [
+        "package", "call", "shell", "cache", "userconfig", "registry",
+        "prefix", "workspace", "node-options",
+      ],
+      stopAtOperand: true,
+    },
+  },
+};
+
+/** Strip wrapper prefixes (`sudo`, `env`, `npx`, ...), including their chdir options. */
+export function unwrapWrappers(input: Arg[], startCtx: PathContext): { args: Arg[]; ctx: PathContext } {
+  let args = input;
+  let ctx = startCtx;
+  for (let depth = 0; depth < 4; depth++) {
+    const name = commandName(args);
+    const wrapper = WRAPPERS[name];
+    if (!wrapper) break;
+    const parsed = parseArgs(args.slice(1), wrapper.spec);
+    if (wrapper.chdirValues) {
+      for (const key of wrapper.chdirValues) {
+        const values = parsed.values.get(key);
+        const last = values?.[values.length - 1];
+        if (!last) continue;
+        const dir = resolveDirectory(last, ctx);
+        ctx = dir === undefined ? withUnknownCwd(ctx) : withCwd(ctx, dir);
+      }
+    }
+    let defaultOperands = parsed.operands;
+    while (defaultOperands.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(defaultOperands[0].text)) {
+      defaultOperands = defaultOperands.slice(1);
+    }
+    const cleaned = wrapper.inner ? wrapper.inner(parsed, defaultOperands) : defaultOperands;
+    if (!cleaned || cleaned.length === 0) break;
+    if (cleaned.length === args.length && cleaned.every((item, i) => item === args[i])) break;
+    args = cleaned;
+  }
+  return { args, ctx };
 }

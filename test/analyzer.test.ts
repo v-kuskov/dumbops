@@ -100,6 +100,13 @@ test("blocks recursive scans of broad windows targets", async () => {
     "find C:",
     "rg foo //server/share",
     "cmd //c dir /s C:\\",
+    "cmd //c dir /s \"/c/Users\"",
+    "cmd //c dir \"/s\" C:/",
+    "powershell Get-ChildItem \"-Recurse\" C:/Users",
+    "powershell -Command \"Get-ChildItem -Recurse -Path \\\"C:/Users\\\"\"",
+    "powershell -Command \"Get-ChildItem -Recurse -Path \\\"/proc\\\"\"",
+    "cmd //c dir /s \"C:\\\"",
+    "cd C:\\ && find .",
     "powershell -Command \"Get-ChildItem C:\\ -Recurse\"",
     "pwsh Get-ChildItem -Recurse C:\\Users",
   ];
@@ -160,6 +167,10 @@ test("allows ordinary outside paths and parent directories, not just cwd", async
   await allowed("grep -r foo C:/Temp/scratch", win);
   await allowed("find /tmp -name '*.log'", linux);
   await allowed("cmd dir /s C:\\Temp\\scratch", win);
+  await allowed("cmd //c dir /s \"C:\\Program Files\"", win);
+  await allowed("powershell -Command \"Get-ChildItem -Recurse -Path \\\"C:/Program Files\\\"\"", win);
+  await allowed("cmd //c dir C:/Temp \"/s\"", win);
+  await allowed("powershell -Command \"Get-ChildItem C:/Temp '-Recurse'\"", win);
   await allowed("powershell -Command \"Get-ChildItem ./src -Recurse\"", win);
 });
 
@@ -245,6 +256,10 @@ test("legitimate commands are not blocked", async () => {
 test("malformed syntax falls back to clear textual matches only", async () => {
   await blocked("grep -r foo / \"unterminated");
   await allowed("echo \"unterminated");
+  await blocked("echo hi && grep -r foo / )");
+  await blocked("cd /&&grep -r foo . )");
+  await blocked("{ grep -r foo / ; } )");
+  await blocked("ls -R )", { cwd: "/", platform: "linux", env: { HOME: "/root" } });
 });
 
 test("tracks cd/pushd targets across stages", async () => {
@@ -314,6 +329,8 @@ test("wrapper prefixes with values and chdir options are handled", async () => {
   await blocked("grep --version=1 -r foo /");
   await allowed("time -p find . -name x");
   await allowed("env -C src grep -r foo .");
+  await blocked("npx -p pkg grep -r foo /");
+  await allowed("npx tsc --noEmit");
 });
 
 test("help/version values for find are not treated as help queries", async () => {

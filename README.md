@@ -12,9 +12,10 @@ are left alone.
 ## Behaviour
 
 The extension registers a `tool_call` handler. When `event.toolName === "bash"`
-and `event.input.command` is a non-empty string, the analyzer splits the command
-into pipeline stages (respecting quotes, escapes, and redirections) and returns
-`{ block: true, reason }` if any stage performs a broad recursive scan.
+and `event.input.command` is a non-empty string, the analyzer parses the command
+into a shell AST (with error recovery for malformed input) and walks every
+simple command with its cwd, returning `{ block: true, reason }` if any of them
+performs a broad recursive scan.
 Non-bash tools and all other commands pass through untouched.
 
 ### Blocked: broad recursive scans

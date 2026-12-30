@@ -9,15 +9,14 @@
 import {
   LangVariant,
   parse,
-  type CallExpr,
   type Command,
   type File,
   type Stmt,
   type Word,
   type WordPart,
 } from "sh-syntax";
-import { fallbackTokens, parseArgs, type Arg, type OptionSpec } from "./args.ts";
-import { evaluateBroadScan } from "./commands.ts";
+import { commandName, extractCallArgs, fallbackTokens, type Arg } from "./args.ts";
+import { evaluateBroadScan, unwrapWrappers } from "./commands.ts";
 import {
   createPathContext,
   resolveDirectory,
@@ -25,7 +24,6 @@ import {
   withUnknownCwd,
   type PathContext,
 } from "./paths.ts";
-import { cleanStage, splitPipelines } from "./split.ts";
 
 export interface AnalyzeOptions {
   cwd?: string;
@@ -44,49 +42,58 @@ export async function analyzeBashCommand(
     options.platform ?? process.platform,
   );
 
-  // Parse the whole command first so compound constructs (if/while/for/case,
+  // Parse the whole command once so compound constructs (if/while/for/case,
   // blocks, subshells, pipelines) are evaluated with real AST semantics.
-  const whole = await tryParseStage(input);
+  const whole = await tryParseCommand(input);
   if (whole) {
     return evalStmts(whole.file.stmts, whole.source, ctx).reason;
   }
 
-  // Malformed input: split into stages and try each one independently.
-  for (const pipeline of splitPipelines(input)) {
-    for (const stage of pipeline.stages) {
-      const outcome = await analyzeStage(stage, ctx);
-      if (outcome.reason) return outcome.reason;
-      // Pipeline stages run in subshells: their cd does not change the outer cwd.
-      if (pipeline.stages.length === 1) ctx = outcome.ctx;
-    }
+  // Unparseable input: one textual pass, split on shell separators so every
+  // segment is still checked. Grouping punctuation is dropped.
+  const tokens = fallbackTokens(input).filter(
+    (token) => token.text !== ")" && token.text !== "(" && token.text !== "}" && token.text !== "{",
+  );
+  for (const segment of splitSegments(tokens)) {
+    let index = 0;
+    while (index < segment.length && segment[index].text === "!") index++;
+    if (index >= segment.length) continue;
+    const unwrapped = unwrapWrappers(segment.slice(index), ctx);
+    const reason = evaluateUnwrapped(unwrapped.args, unwrapped.ctx);
+    if (reason) return reason;
+    ctx = cwdEffectFromArgs(unwrapped.args, unwrapped.ctx, ctx).ctx;
   }
   return undefined;
 }
 
-async function analyzeStage(stage: string, ctx: PathContext): Promise<EvalResult> {
-  const parsed = await tryParseStage(stage);
-  if (parsed) return evalStmts(parsed.file.stmts, parsed.source, ctx);
-
-  const cleaned = cleanStage(stage);
-  if (cleaned && cleaned !== stage) {
-    const cleanedParsed = await tryParseStage(cleaned);
-    if (cleanedParsed) return evalStmts(cleanedParsed.file.stmts, cleanedParsed.source, ctx);
+function splitSegments(tokens: Arg[]): Arg[][] {
+  const segments: Arg[][] = [];
+  let current: Arg[] = [];
+  const push = () => {
+    if (current.length > 0) segments.push(current);
+    current = [];
+  };
+  for (const token of tokens) {
+    const pieces = token.text.split(/&&|\|\||;;|[;&|]/);
+    if (pieces.length === 1) {
+      current.push(token);
+      continue;
+    }
+    for (let i = 0; i < pieces.length; i++) {
+      if (pieces[i]) current.push({ ...token, text: pieces[i] });
+      if (i < pieces.length - 1) push();
+    }
   }
-
-  // Malformed syntax fallback: only clear textual forms are blocked.
-  const tokens = fallbackTokens(cleaned || stage);
-  let index = 0;
-  while (index < tokens.length && tokens[index].text === "!") index++;
-  if (index >= tokens.length) return { ctx };
-  const unwrapped = unwrapWrappers(tokens.slice(index), ctx);
-  const reason = evaluateUnwrapped(unwrapped.args, unwrapped.ctx, 0);
-  if (reason) return { reason, ctx };
-  return cwdEffectFromArgs(unwrapped.args, unwrapped.ctx, ctx);
+  push();
+  return segments;
 }
 
-async function tryParseStage(text: string): Promise<{ file: File; source: string } | undefined> {
+async function tryParseCommand(text: string): Promise<{ file: File; source: string } | undefined> {
   try {
-    return { file: await parse(text, { variant: LangVariant.LangBash, recoverErrors: 0 }), source: text };
+    return {
+      file: await parse(text, { variant: LangVariant.LangBash, recoverErrors: 50 }),
+      source: text,
+    };
   } catch {
     return undefined;
   }
@@ -101,14 +108,22 @@ interface EvalResult {
   ctx: PathContext;
 }
 
+/** Run in a subshell scope: blocks inside still count, cwd changes are discarded. */
+function inSubshell(outer: PathContext, run: () => EvalResult): EvalResult {
+  const inner = run();
+  return { reason: inner.reason, ctx: outer };
+}
+
 function evalStmts(stmts: Stmt[] | null | undefined, source: string, ctx: PathContext): EvalResult {
   let current = ctx;
   for (const stmt of stmts ?? []) {
     if (!stmt) continue;
-    const result = evalCommand(stmt.cmd, source, current);
-    if (result.reason) return result;
     // Background jobs run in a subshell: their cd does not leak.
-    if (!stmt.background) current = result.ctx;
+    const result = stmt.background
+      ? inSubshell(current, () => evalCommand(stmt.cmd, source, current))
+      : evalCommand(stmt.cmd, source, current);
+    if (result.reason) return result;
+    current = result.ctx;
   }
   return { ctx: current };
 }
@@ -125,11 +140,11 @@ function evalCommand(cmd: Command | null | undefined, source: string, ctx: PathC
       const isPipe = source[cmd.opPos.offset] === "|" && source[cmd.opPos.offset + 1] !== "|";
       if (isPipe) {
         // Pipeline elements run in subshells: evaluate both, discard cwd changes.
-        const left = evalCommandOrStmt(cmd.x, source, ctx);
-        if (left.reason) return left;
-        const right = evalCommandOrStmt(cmd.y, source, ctx);
-        if (right.reason) return right;
-        return { ctx };
+        return inSubshell(ctx, () => {
+          const left = evalCommandOrStmt(cmd.x, source, ctx);
+          if (left.reason) return left;
+          return evalCommandOrStmt(cmd.y, source, ctx);
+        });
       }
       const left = evalCommandOrStmt(cmd.x, source, ctx);
       if (left.reason) return left;
@@ -137,8 +152,7 @@ function evalCommand(cmd: Command | null | undefined, source: string, ctx: PathC
     }
     case "Subshell": {
       // A subshell's cd does not leak back to the outer shell.
-      const inner = evalStmts(cmd.stmts, source, ctx);
-      return { reason: inner.reason, ctx };
+      return inSubshell(ctx, () => evalStmts(cmd.stmts, source, ctx));
     }
     case "Block":
       return evalStmts(cmd.stmts, source, ctx);
@@ -158,7 +172,7 @@ function evalCommand(cmd: Command | null | undefined, source: string, ctx: PathC
       if (cmd.loop && "items" in cmd.loop) {
         for (const item of cmd.loop.items) {
           const nested = evalWord(item, source, ctx);
-          if (nested.reason) return { reason: nested.reason, ctx };
+          if (nested.reason) return nested;
         }
       }
       return evalStmts(cmd.do, source, ctx);
@@ -166,7 +180,7 @@ function evalCommand(cmd: Command | null | undefined, source: string, ctx: PathC
     case "RepeatClause": {
       if (cmd.count) {
         const nested = evalWord(cmd.count, source, ctx);
-        if (nested.reason) return { reason: nested.reason, ctx };
+        if (nested.reason) return nested;
       }
       return evalStmts(cmd.do, source, ctx);
     }
@@ -181,13 +195,13 @@ function evalCommand(cmd: Command | null | undefined, source: string, ctx: PathC
     case "CaseClause": {
       if (cmd.word) {
         const nested = evalWord(cmd.word, source, ctx);
-        if (nested.reason) return { reason: nested.reason, ctx };
+        if (nested.reason) return nested;
       }
       let current = ctx;
       for (const item of cmd.items) {
         for (const pattern of item.patterns) {
           const nested = evalWord(pattern, source, current);
-          if (nested.reason) return { reason: nested.reason, ctx: current };
+          if (nested.reason) return nested;
         }
         const body = evalStmts(item.stmts, source, current);
         if (body.reason) return body;
@@ -213,8 +227,7 @@ function evalCommand(cmd: Command | null | undefined, source: string, ctx: PathC
     }
     case "CoprocClause": {
       // Coproc runs in a subshell: catch blocks inside, discard cwd changes.
-      const inner = evalCommandOrStmt(cmd.stmt, source, ctx);
-      return { reason: inner.reason, ctx };
+      return inSubshell(ctx, () => evalCommandOrStmt(cmd.stmt, source, ctx));
     }
     case "FuncDecl":
     case "TestDecl":
@@ -240,10 +253,10 @@ function evalCall(
   for (const word of words) {
     if (!word) continue;
     const result = evalWord(word, source, ctx);
-    if (result.reason) return { reason: result.reason, ctx };
+    if (result.reason) return result;
   }
   const unwrapped = unwrapWrappers(args, ctx);
-  const reason = evaluateUnwrapped(unwrapped.args, unwrapped.ctx, 0);
+  const reason = evaluateUnwrapped(unwrapped.args, unwrapped.ctx);
   if (reason) return { reason, ctx };
   return cwdEffectFromArgs(unwrapped.args, unwrapped.ctx, ctx);
 }
@@ -259,8 +272,7 @@ function evalWord(word: Word, source: string, ctx: PathContext): EvalResult {
 function evalWordPart(part: WordPart, source: string, ctx: PathContext): EvalResult {
   if (part.type === "CmdSubst" || part.type === "ProcSubst") {
     // Subshell: changes do not leak, but blocked commands inside are caught.
-    const inner = evalStmts(part.stmts, source, ctx);
-    return { reason: inner.reason, ctx };
+    return inSubshell(ctx, () => evalStmts(part.stmts, source, ctx));
   }
   if (part.type === "DblQuoted") {
     for (const nested of part.parts) {
@@ -279,116 +291,8 @@ function evalWordPart(part: WordPart, source: string, ctx: PathContext): EvalRes
 }
 
 // ---------------------------------------------------------------------------
-// AST argument extraction
-// ---------------------------------------------------------------------------
-
-function wordToArg(word: Word, source: string): Arg {
-  let text = "";
-  let dynamic = false;
-  const quoted = word.parts.length > 0 && word.parts.every((p) => p.type === "SglQuoted" || p.type === "DblQuoted");
-  const add = (part: WordPart): void => {
-    switch (part.type) {
-      case "Lit":
-        text += part.value;
-        return;
-      case "SglQuoted":
-        text += part.value;
-        return;
-      case "DblQuoted":
-        for (const nested of part.parts) add(nested);
-        return;
-      case "ParamExp":
-        text += source.slice(part.start, part.end);
-        dynamic = true;
-        return;
-      case "CmdSubst":
-      case "ProcSubst":
-      case "ArithmExp":
-      case "ExtGlob":
-      case "BraceExp":
-        text += source.slice(part.start, part.end);
-        dynamic = true;
-        return;
-    }
-  };
-  for (const part of word.parts) add(part);
-  return { text, dynamic, quoted };
-}
-
-function extractCallArgs(call: CallExpr, source: string): Arg[] {
-  return call.args.map((word) => wordToArg(word, source));
-}
-
-// ---------------------------------------------------------------------------
 // Command dispatch
 // ---------------------------------------------------------------------------
-
-function commandName(args: Arg[]): string {
-  const raw = args[0]?.text ?? "";
-  const base = raw.split(/[\\/]/).pop() ?? raw;
-  return base.toLowerCase().replace(/\.exe$/, "");
-}
-
-interface WrapperDef {
-  spec: OptionSpec;
-  /** Short/long option names whose value is a directory to chdir into. */
-  chdirValues?: readonly string[];
-}
-
-const WRAPPERS: Record<string, WrapperDef> = {
-  sudo: {
-    spec: {
-      shortValue: "ugpCDhUrT",
-      longValue: ["user", "group", "prompt", "chdir", "close-from", "host", "other-user", "role", "type"],
-      stopAtOperand: true,
-    },
-    chdirValues: ["D", "chdir"],
-  },
-  env: {
-    spec: {
-      shortValue: "uCS",
-      longValue: ["unset", "chdir", "split-string"],
-      stopAtOperand: true,
-    },
-    chdirValues: ["C", "chdir"],
-  },
-  nice: { spec: { shortValue: "n", longValue: ["adjustment"], stopAtOperand: true } },
-  time: { spec: { shortValue: "fo", longValue: ["format", "output"], stopAtOperand: true } },
-  exec: { spec: { shortValue: "a", stopAtOperand: true } },
-  command: { spec: { stopAtOperand: true } },
-  nohup: { spec: { stopAtOperand: true } },
-  builtin: { spec: { stopAtOperand: true } },
-};
-
-/** Strip wrapper prefixes (`sudo`, `env`, `time`, ...), including their chdir options. */
-function unwrapWrappers(input: Arg[], startCtx: PathContext): { args: Arg[]; ctx: PathContext } {
-  let args = input;
-  let ctx = startCtx;
-  for (let depth = 0; depth < 4; depth++) {
-    const name = commandName(args);
-    const wrapper = WRAPPERS[name];
-    if (!wrapper) break;
-    const parsed = parseArgs(args.slice(1), wrapper.spec);
-    if (name === "command" && (parsed.shortFlags.has("v") || parsed.shortFlags.has("V"))) break;
-    if (wrapper.chdirValues) {
-      for (const key of wrapper.chdirValues) {
-        const values = parsed.values.get(key);
-        const last = values?.[values.length - 1];
-        if (!last) continue;
-        const dir = resolveDirectory(last, ctx);
-        ctx = dir === undefined ? withUnknownCwd(ctx) : withCwd(ctx, dir);
-      }
-    }
-    let cleaned = parsed.operands;
-    while (cleaned.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(cleaned[0].text)) {
-      cleaned = cleaned.slice(1);
-    }
-    if (cleaned.length === 0) break;
-    if (cleaned.length === args.length && cleaned.every((item, i) => item === args[i])) break;
-    args = cleaned;
-  }
-  return { args, ctx };
-}
 
 function skipLeadingFlags(args: Arg[]): Arg[] {
   let index = 1;
@@ -404,40 +308,9 @@ function skipLeadingFlags(args: Arg[]): Arg[] {
   return args.slice(index);
 }
 
-function evaluateCall(rawArgs: Arg[], ctx: PathContext, depth: number): string | undefined {
-  const unwrapped = unwrapWrappers(rawArgs, ctx);
-  return evaluateUnwrapped(unwrapped.args, unwrapped.ctx, depth);
-}
-
-function evaluateUnwrapped(args: Arg[], ctx: PathContext, depth: number): string | undefined {
+function evaluateUnwrapped(args: Arg[], ctx: PathContext): string | undefined {
   if (args.length === 0) return undefined;
-  const name = commandName(args);
-
-  if (name === "npx" && depth < 2) {
-    const index = npxCommandIndex(args);
-    if (index < args.length) return evaluateCall(args.slice(index), ctx, depth + 1);
-    return undefined;
-  }
-
-  return evaluateBroadScan(name, args, ctx);
-}
-
-function npxCommandIndex(args: Arg[]): number {
-  let index = 1;
-  while (index < args.length) {
-    const text = args[index].text;
-    if (text === "--") return index + 1;
-    if (text === "-p" || text === "--package") {
-      index += 2;
-      continue;
-    }
-    if (text.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return index;
+  return evaluateBroadScan(commandName(args), args, ctx);
 }
 
 // ---------------------------------------------------------------------------

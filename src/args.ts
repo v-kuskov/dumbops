@@ -1,6 +1,9 @@
 /**
- * Shell-argument helpers: a compact getopt-like parser for bash command args.
+ * Shell-argument helpers: the single owner of the `Arg` contract (text is
+ * unquoted, `dynamic` marks unresolvable expansions, `quoted` marks a
+ * wholly-quoted word), Arg construction, and a compact getopt-like parser.
  */
+import type { CallExpr, Word, WordPart } from "sh-syntax";
 
 export interface Arg {
   /** Unquoted textual value when static; reconstructed source for dynamic parts. */
@@ -122,6 +125,55 @@ export function parseArgs(args: readonly Arg[], spec: OptionSpec = {}): ParsedAr
     }
   }
   return { shortFlags, longFlags, values, operands };
+}
+
+export function wordToArg(word: Word, source: string): Arg {
+  let text = "";
+  let dynamic = false;
+  const quoted = word.parts.length > 0 && word.parts.every((p) => p.type === "SglQuoted" || p.type === "DblQuoted");
+  const add = (part: WordPart): void => {
+    switch (part.type) {
+      case "Lit":
+        text += part.value;
+        return;
+      case "SglQuoted":
+        text += part.value;
+        return;
+      case "DblQuoted": {
+        const before = text.length;
+        for (const nested of part.parts) add(nested);
+        if (part.right?.recovered && text.length > before && text.endsWith('"')) {
+          text = text.slice(0, -1);
+        }
+        return;
+      }
+      case "ParamExp":
+        text += source.slice(part.start, part.end);
+        dynamic = true;
+        return;
+      case "CmdSubst":
+      case "ProcSubst":
+      case "ArithmExp":
+      case "ExtGlob":
+      case "BraceExp":
+        text += source.slice(part.start, part.end);
+        dynamic = true;
+        return;
+    }
+  };
+  for (const part of word.parts) add(part);
+  return { text, dynamic, quoted };
+}
+
+export function extractCallArgs(call: CallExpr, source: string): Arg[] {
+  return call.args.map((word) => wordToArg(word, source));
+}
+
+/** Lowercased basename of the command word, without a Windows `.exe` suffix. */
+export function commandName(args: Arg[]): string {
+  const raw = args[0]?.text ?? "";
+  const base = raw.split(/[\\/]/).pop() ?? raw;
+  return base.toLowerCase().replace(/\.exe$/, "");
 }
 
 export function optionValues(parsed: ParsedArgs, ...keys: string[]): Arg[] {

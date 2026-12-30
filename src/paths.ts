@@ -41,14 +41,14 @@ export function withUnknownCwd(ctx: PathContext): PathContext {
   return { ...ctx, cwd: undefined };
 }
 
-export function isBroadTarget(arg: Arg | string, ctx: PathContext): boolean {
-  const raw = stripQuotes(arg);
+export function isBroadTarget(arg: Arg, ctx: PathContext): boolean {
+  const raw = arg.text.trim();
   if (!raw) return false;
 
   // Virtual filesystems are always broad targets for a scan.
   if (/^\/proc(\/|$)/.test(raw) || /^\/sys(\/|$)/.test(raw)) return true;
 
-  const text = staticPathText(raw, ctx, typeof arg === "string" ? undefined : arg);
+  const text = staticPathText(raw, ctx, arg);
   if (text === undefined) return false;
 
   const slashed = text.replace(/\\/g, "/");
@@ -62,16 +62,12 @@ export function isBroadTarget(arg: Arg | string, ctx: PathContext): boolean {
  * Resolve a directory path (e.g. a `cd` target) to an absolute path string.
  * Returns undefined when the path cannot be resolved statically.
  */
-export function resolveDirectory(arg: Arg | string, ctx: PathContext): string | undefined {
-  const text = staticPathText(stripQuotes(arg), ctx, typeof arg === "string" ? undefined : arg);
+export function resolveDirectory(target: Arg | string, ctx: PathContext): string | undefined {
+  const raw = typeof target === "string" ? target.trim() : target.text.trim();
+  const text = staticPathText(raw, ctx, typeof target === "string" ? undefined : target);
   if (text === undefined) return undefined;
   const resolved = resolve(text.replace(/\\/g, "/"), ctx);
   return resolved ? formatPath(resolved) : undefined;
-}
-
-function stripQuotes(arg: Arg | string): string {
-  const rawArg = typeof arg === "string" ? arg : arg.text;
-  return rawArg.trim().replace(/^(['"])(.*)\1$/, "$2");
 }
 
 /**
