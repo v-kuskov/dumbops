@@ -1,0 +1,37 @@
+{
+  "name": "pi-dumbops",
+  "version": "0.1.0",
+  "description": "Deterministic gate for pi bash tool calls that hard-blocks whole-filesystem recursive scans (find /, grep -r /, ...)",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "dumbops",
+    "guard",
+    "bash",
+    "deterministic"
+  ],
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "index.ts"
+    ]
+  },
+  "dependencies": {
+    "sh-syntax": "0.8.7"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "files": [
+    "index.ts",
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test --experimental-strip-types \"test/*.test.ts\""
+  },
+  "engines": {
+    "node": ">=22.19"
+  }
+}
