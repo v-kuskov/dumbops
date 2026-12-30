@@ -374,3 +374,11 @@ test("quoted home-like targets are literal, not broad", async () => {
   await allowed("tree -V /");
   await allowed("ag -V foo /");
 });
+
+test("Windows cwd with backslashes resolves relative targets correctly", async () => {
+  const opts = { cwd: "D:\\Code\\pi-tools\\supervisor", platform: "win32" as const, env: win.env };
+  await allowed("find .. -name AGENTS.md -o -name CLAUDE.md", opts);
+  await allowed("grep -r foo ..", opts);
+  const homeCwd = { cwd: "C:\\Users\\nene", platform: "win32" as const, env: win.env };
+  await blocked("find .. -name x", homeCwd);
+});

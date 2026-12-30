@@ -159,8 +159,11 @@ function drivePath(letter: string, rest: string): NormalizedPath {
 }
 
 function toAbsolute(cwd: string): NormalizedPath | undefined {
-  if (/^[A-Za-z]:/.test(cwd)) return drivePath(cwd[0], cwd.slice(2));
-  if (cwd.startsWith("/")) return { root: "/", segments: normalizeSegments([], cwd.split("/")), rootBased: true };
+  const normalized = cwd.replace(/\\/g, "/");
+  if (/^[A-Za-z]:/.test(normalized)) return drivePath(normalized[0], normalized.slice(2));
+  if (normalized.startsWith("/")) {
+    return { root: "/", segments: normalizeSegments([], normalized.split("/")), rootBased: true };
+  }
   return undefined;
 }
 
